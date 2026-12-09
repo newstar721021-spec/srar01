@@ -15,27 +15,103 @@ from bs4 import BeautifulSoup
 OUT_FILE = "data/主力淨買超.csv"
 URL = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco_{code}.djhtm"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-INCLUDE_OTC = False   # 要連上櫃股票一起抓，改成 True
+INCLUDE_OTC = True    # 是否連上櫃股票一起抓（不要上櫃就改成 False）
 START_CODE = "1101"
 WORKERS = 5           # 同時抓幾檔（想更保守就改成 3，想更快改成 8）
 SLEEP_SEC = 0.2       # 每條線抓完一檔後的停頓
 TIMEOUT = 15          # 單次請求最久等幾秒
 
 
-def get_stock_list():
-    """從證交所／櫃買中心開放資料取得股票代號與名稱。"""
-    urls = ["https://openapi.twse.com.tw/v1/opendata/t187ap03_L"]
-    if INCLUDE_OTC:
-        urls.append("https://openapi.tpex.org.tw/v1/mopsfin_t187ap03_O")
+CUSTOM_FILE = "stocks.csv"   # 你自己整理的股票清單（前兩欄：代號、名稱）
+
+
+def load_custom_list():
+    """讀取 stocks.csv，用來補上證交所清單沒有的股票（創新板、上櫃等）。沒有這個檔案就略過。"""
+    if not os.path.exists(CUSTOM_FILE):
+        return []
+    try:
+        df = pd.read_csv(CUSTOM_FILE, dtype=str, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        df = pd.read_csv(CUSTOM_FILE, dtype=str, encoding="cp950")
     rows = []
-    for u in urls:
-        data = requests.get(u, headers=HEADERS, timeout=30).json()
-        for d in data:
-            code = str(d.get("公司代號", "")).strip()
-            name = str(d.get("公司簡稱", "")).strip()
-            if re.fullmatch(r"\d{4}", code) and code >= START_CODE:
-                rows.append((code, name))
-    return sorted(set(rows))
+    for _, r in df.iterrows():
+        code = str(r.iloc[0]).strip()
+        name = ""
+        if df.shape[1] > 1 and pd.notna(r.iloc[1]):
+            name = str(r.iloc[1]).strip()
+        if re.fullmatch(r"\d{4}", code):
+            rows.append((code, name))
+    return rows
+
+
+def get_openapi_list():
+    """證交所開放資料：上市公司基本資料（第一版就是用這個，已驗證可用）。"""
+    data = requests.get("https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+                        headers=HEADERS, timeout=30).json()
+    rows = []
+    for d in data:
+        code = str(d.get("公司代號", "")).strip()
+        name = str(d.get("公司簡稱", "")).strip()
+        if re.fullmatch(r"\d{4}", code) and code >= START_CODE:
+            rows.append((code, name))
+    return rows
+
+
+def get_isin_list(mode):
+    """證交所「國際證券辨識號碼一覽表」：mode=2 上市（含創新板）、mode=4 上櫃。新掛牌的股票會自動出現。"""
+    url = f"https://isin.twse.com.tw/isin/C_public.jsp?strMode={mode}"
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    soup = BeautifulSoup(r.content.decode("cp950", errors="ignore"), "html.parser")
+    rows, markets, section = [], Counter(), ""
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all("td")
+        if not tds:
+            continue
+        if len(tds) <= 1:                      # 分類標題列，例如「股票」「ETF」
+            section = tds[0].get_text(strip=True)
+            continue
+        if section != "股票":
+            continue
+        parts = re.split(r"\s+", tds[0].get_text(strip=True), maxsplit=1)
+        code = parts[0]
+        name = parts[1] if len(parts) > 1 else ""
+        if re.fullmatch(r"\d{4}", code) and code >= START_CODE:
+            rows.append((code, name))
+            if len(tds) > 3:
+                markets[tds[3].get_text(strip=True)] += 1
+    return rows, markets
+
+
+def get_stock_list():
+    """合併三個來源：證交所開放資料、ISIN 清單（上市／創新板／上櫃）、你自己的 stocks.csv。"""
+    merged = {}
+
+    custom = load_custom_list()
+    merged.update(dict(custom))
+
+    isin_all = []
+    modes = [(2, "上市")] + ([(4, "上櫃")] if INCLUDE_OTC else [])
+    for mode, label in modes:
+        try:
+            rows, markets = get_isin_list(mode)
+            print(f"ISIN {label}清單：{len(rows)} 檔 {dict(markets)}", flush=True)
+            isin_all += rows
+        except Exception as e:
+            print(f"ISIN {label}清單取得失敗，略過（{e}）", flush=True)
+    merged.update(dict(isin_all))
+
+    openapi = []
+    try:
+        openapi = get_openapi_list()
+        print(f"證交所開放資料：{len(openapi)} 檔", flush=True)
+    except Exception as e:
+        print(f"證交所開放資料取得失敗，略過（{e}）", flush=True)
+    merged.update(dict(openapi))  # 名稱以證交所開放資料為準
+
+    if not merged:
+        raise SystemExit("三個股票清單來源都失敗，結束")
+    print(f"stocks.csv：{len(custom)} 檔；合計 {len(merged)} 檔", flush=True)
+    return sorted(merged.items())
 
 
 def fetch_one(code):
