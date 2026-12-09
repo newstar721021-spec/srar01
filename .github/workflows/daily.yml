@@ -2,8 +2,9 @@ name: 每日抓取主力買賣超
 
 on:
   schedule:
-    - cron: "0 11 * * 1-5"   # 台灣時間 週一到週五 19:00
-  workflow_dispatch:          # 也可以手動按按鈕執行
+    - cron: "23 11 * * 1-5"   # 台灣時間 19:23
+    - cron: "17 13 * * 1-5"   # 台灣時間 21:17(備用)
+  workflow_dispatch:
 
 permissions:
   contents: write
